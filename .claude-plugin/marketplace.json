@@ -1,0 +1,11 @@
+{
+  "name": "files-panel",
+  "owner": { "name": "dhiepraaa" },
+  "plugins": [
+    {
+      "name": "files-panel",
+      "source": "./",
+      "description": "Card-style Files pane: what Claude reads or edits, touched files, colored file tree"
+    }
+  ]
+}

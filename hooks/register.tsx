@@ -1,0 +1,511 @@
+import { atom, read, update } from 'claude-code'
+import type { Register } from 'claude-code'
+
+import type { Act, ActKind, Git, Now } from '../types'
+
+const PANE = 'files'
+
+const rootA = atom({ plugin: 'files-panel', key: 'root' } as const, '')
+const expandedA = atom({ plugin: 'files-panel', key: 'expanded' } as const, [], { shape: 'exp-1' })
+const queryA = atom({ plugin: 'files-panel', key: 'query' } as const, '')
+const sizesA = atom({ plugin: 'files-panel', key: 'showSizes' } as const, false)
+const actsA = atom({ plugin: 'files-panel', key: 'acts' } as const, {}, { shape: 'acts-1' })
+const nowA = atom({ plugin: 'files-panel', key: 'now' } as const, null, { shape: 'now-1' })
+const turnA = atom({ plugin: 'files-panel', key: 'turnAt' } as const, 0)
+const gitA = atom({ plugin: 'files-panel', key: 'git' } as const, null, { shape: 'git-1' })
+
+// ---------- colours ----------
+const PURPLE = '#8B6CEF'
+const ORANGE = '#E07B39'
+const BEIGE = '#C9B48A'
+const GREEN = '#3E9B57'
+const BLUE = '#4A90D9'
+
+const BADGES: Record<string, [string, string]> = {
+  js: ['JS', '#E8B923'], jsx: ['JSX', '#E8B923'], mjs: ['JS', '#E8B923'], cjs: ['JS', '#E8B923'],
+  ts: ['TS', '#3178C6'], tsx: ['TSX', '#3178C6'],
+  py: ['PY', '#3776AB'], ps1: ['PS', '#2C6EB5'], sh: ['SH', '#6B7280'], bat: ['BAT', '#6B7280'],
+  pdf: ['PDF', '#D64545'],
+  csv: ['CSV', '#2E9D5B'], xlsx: ['XLS', '#1F7A44'], xls: ['XLS', '#1F7A44'], xlsm: ['XLS', '#1F7A44'],
+  md: ['MD', '#4A7BD0'], txt: ['TXT', '#8A8F98'], log: ['LOG', '#8A8F98'],
+  doc: ['DOC', '#2B5BB8'], docx: ['DOC', '#2B5BB8'], ppt: ['PPT', '#C8532E'], pptx: ['PPT', '#C8532E'],
+  json: ['{}', '#3E9B57'], yml: ['YML', '#9B59B6'], yaml: ['YML', '#9B59B6'], toml: ['TOML', '#9B59B6'],
+  html: ['HTM', '#E34C26'], css: ['CSS', '#7952B3'],
+  png: ['IMG', '#C2410C'], jpg: ['IMG', '#C2410C'], jpeg: ['IMG', '#C2410C'], gif: ['IMG', '#C2410C'], webp: ['IMG', '#C2410C'], svg: ['SVG', '#C2410C'],
+  mp4: ['VID', '#7C3AED'], mov: ['VID', '#7C3AED'], mkv: ['VID', '#7C3AED'],
+  wav: ['AUD', '#DB2777'], mp3: ['AUD', '#DB2777'],
+  blend: ['BLD', '#E87D0D'], dxf: ['DXF', '#0E7490'], dwg: ['DWG', '#0E7490'],
+  zip: ['ZIP', '#6B7280'], exe: ['EXE', '#6B7280'],
+}
+const OPENED_EXT = new Set(['pdf', 'docx', 'doc', 'xlsx', 'xls', 'xlsm', 'pptx', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'mp4', 'mov'])
+
+// ---------- helpers ----------
+const norm = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '')
+const keyOf = (p: string) => norm(p).toLowerCase()
+const base = (p: string) => norm(p).split('/').pop() || p
+const dirOf = (p: string) => { const n = norm(p); const i = n.lastIndexOf('/'); return i > 0 ? n.slice(0, i) : n }
+const ext = (name: string) => { const i = name.lastIndexOf('.'); return i > 0 ? name.slice(i + 1).toLowerCase() : '' }
+const join = (a: string, b: string) => `${norm(a)}/${b}`
+const rel = (p: string, root: string) => {
+  const k = keyOf(p), r = keyOf(root)
+  return k.startsWith(r + '/') ? norm(p).slice(r.length + 1) : norm(p)
+}
+
+function badgeOf(name: string, isDir = false): [string, string] {
+  if (isDir) return ['', BLUE]
+  if (name === '.gitignore' || name === '.gitattributes') return ['GIT', '#6B7280']
+  if (name.startsWith('.env')) return ['ENV', '#6B7280']
+  return BADGES[ext(name)] ?? [ext(name).slice(0, 3).toUpperCase() || 'FILE', '#8A8F98']
+}
+
+const MON = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
+function when(ms: number): string {
+  if (!ms) return ''
+  const d = new Date(ms), n = new Date()
+  const pad = (x: number) => String(x).padStart(2, '0')
+  if (d.toDateString() === n.toDateString()) return `${pad(d.getHours())}:${pad(d.getMinutes())}`
+  return d.getFullYear() === n.getFullYear()
+    ? `${d.getDate()} ${MON[d.getMonth()]}`
+    : `${MON[d.getMonth()]} ${d.getFullYear()}`
+}
+function size(b: number): string {
+  if (b < 1024) return `${b} B`
+  if (b < 1024 ** 2) return `${(b / 1024).toFixed(0)} KB`
+  if (b < 1024 ** 3) return `${(b / 1024 ** 2).toFixed(1)} MB`
+  return `${(b / 1024 ** 3).toFixed(1)} GB`
+}
+
+function pill(a: Act): { label: string; color: string } {
+  if (a.kind === 'read') return a.isLive
+    ? { label: 'Reading', color: PURPLE }
+    : { label: OPENED_EXT.has(ext(a.path)) ? 'Opened' : 'Read', color: PURPLE }
+  if (a.kind === 'edit') return { label: a.isLive ? 'Editing' : 'Edited', color: ORANGE }
+  if (a.kind === 'create') return { label: a.isLive ? 'Writing' : 'Created', color: ORANGE }
+  return { label: 'Committed', color: GREEN }
+}
+
+// ---------- svg icons ----------
+const ICON_FOLDER = (open: boolean) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 20 16"><path d="M1.5 3.2c0-.9.7-1.6 1.6-1.6h4.2l1.8 2h7.8c.9 0 1.6.7 1.6 1.6v8c0 .9-.7 1.6-1.6 1.6H3.1c-.9 0-1.6-.7-1.6-1.6z" fill="${open ? BLUE : 'none'}" fill-opacity="${open ? 0.18 : 0}" stroke="${BLUE}" stroke-width="1.4" stroke-linejoin="round"/></svg>`
+const DOT = (c: string) => `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 10 10"><circle cx="5" cy="5" r="4" fill="${c}"/></svg>`
+
+// ---------- pixel Clawd scenes for the status card (40 x 40 grid) ----------
+const CLAY = '#D97757'
+const INK = '#1F1E1D'
+type Px = [number, number, number, number, string]
+const rects = (list: Px[]) => list.map(([x, y, w, h, c]) => `<rect x="${x}" y="${y}" width="${w}" height="${h}" fill="${c}"/>`).join('')
+const g = (cls: string, list: Px[]) => `<g class="${cls}">${rects(list)}</g>`
+// Each scene carries its own CSS under a scene prefix, so scenes never share keyframes.
+const scene = (bg: string, css: string, body: string) =>
+  `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 40 40" shape-rendering="crispEdges"><style>g{transform-box:fill-box}${css}@media (prefers-reduced-motion: reduce){g{animation:none!important}}</style><circle cx="20" cy="20" r="20" fill="${bg}" fill-opacity="0.16"/>${body}</svg>`
+// Clawd's body: 16 x 12 at (x, y), arms on both sides, two eyes.
+const clawdBody = (x: number, y: number, eyes: Px[], armL: Px | null = [x - 4, y + 4, 4, 4, CLAY], armR: Px | null = [x + 16, y + 4, 4, 4, CLAY]): Px[] => [
+  [x, y, 16, 12, CLAY],
+  ...(armL ? [armL] : []),
+  ...(armR ? [armR] : []),
+  ...eyes,
+]
+
+// IDLE: Clawd asleep on the floor, breathing, with Zs drifting up.
+const ICON_SLEEP = (c: string) =>
+  scene(
+    c,
+    '.sb{animation:sb 3s ease-in-out infinite;transform-origin:50% 100%}@keyframes sb{50%{transform:scaleY(.92)}}' +
+      '.z1,.z2{opacity:0;animation:zz 3s linear infinite}.z2{animation-delay:1.5s}@keyframes zz{0%{opacity:0;transform:translate(0,0)}20%{opacity:1}100%{opacity:0;transform:translate(4px,-8px)}}',
+    rects([[6, 31, 28, 1, '#8A8F98']]) +
+      g('sb', [
+        ...clawdBody(10, 19, [[12, 23, 3, 1, INK], [21, 23, 3, 1, INK]], [7, 25, 3, 4, CLAY], [26, 25, 3, 4, CLAY]),
+        [11, 31 - 1, 3, 1, CLAY],
+        [22, 31 - 1, 3, 1, CLAY],
+      ]) +
+      g('z1', [[27, 13, 4, 1, c], [29, 14, 1, 1, c], [28, 15, 1, 1, c], [27, 16, 4, 1, c]]) +
+      g('z2', [[31, 8, 3, 1, c], [32, 9, 1, 1, c], [31, 10, 3, 1, c]]),
+  )
+
+// Reading: Clawd on a sofa with an open book; a page turns now and then.
+const ICON_READ = (c: string) =>
+  scene(
+    c,
+    '.pg{animation:pg 2.4s ease-in-out infinite;transform-origin:0 50%}@keyframes pg{0%,70%{transform:scaleX(1)}80%{transform:scaleX(.5)}90%{transform:scaleX(-.2)}}' +
+      '.eh{animation:eh 2.4s ease-in-out infinite}@keyframes eh{50%{transform:translateX(1px)}}',
+    rects([
+      [4, 15, 32, 11, '#5B6B8C'], // sofa back
+      [2, 20, 5, 13, '#4A5877'], [33, 20, 5, 13, '#4A5877'], // arms
+      [4, 26, 32, 6, '#6E7FA3'], // seat
+      [5, 32, 2, 3, '#3A2A1E'], [33, 32, 2, 3, '#3A2A1E'], // feet
+    ]) +
+      rects(clawdBody(12, 14, [], [9, 21, 4, 4, CLAY], [27, 21, 4, 4, CLAY])) +
+      g('eh', [[14, 17, 2, 2, INK], [24, 17, 2, 2, INK]]) +
+      rects([
+        [12, 21, 16, 7, '#6B3FA0'], // cover
+        [13, 21, 7, 6, '#F8F6F1'], [20, 21, 7, 6, '#F8F6F1'], // pages
+        [19, 21, 2, 7, '#4B2A78'], // spine
+        [14, 23, 4, 1, '#B9BCC4'], [14, 25, 4, 1, '#B9BCC4'], [22, 23, 4, 1, '#B9BCC4'],
+      ]) +
+      g('pg', [[21, 21, 6, 6, '#ECE9E2'], [22, 23, 3, 1, '#B9BCC4']]),
+  )
+
+// Editing: Clawd at a desk writing a letter; the pen scribbles and the line grows.
+const ICON_WRITE = (c: string) =>
+  scene(
+    c,
+    '.pn{animation:pn .5s ease-in-out infinite alternate}@keyframes pn{to{transform:translate(-3px,1px)}}' +
+      '.ln{animation:ln 2s linear infinite;transform-origin:0 0}@keyframes ln{0%{transform:scaleX(0)}100%{transform:scaleX(1)}}',
+    rects(clawdBody(10, 11, [[13, 15, 2, 2, INK], [21, 15, 2, 2, INK]], [6, 18, 4, 4, CLAY], null)) +
+      rects([
+        [2, 25, 36, 3, '#9A6A3A'], // desk top
+        [4, 28, 2, 9, '#7A5230'], [34, 28, 2, 9, '#7A5230'], // legs
+        [15, 20, 14, 5, '#F8F6F1'], // letter
+        [16, 21, 10, 1, '#B9BCC4'],
+      ]) +
+      g('ln', [[16, 23, 9, 1, INK]]) +
+      g('pn', [[26, 18, 4, 4, CLAY], [28, 13, 2, 7, '#2F4A6B'], [28, 20, 1, 2, INK]]),
+  )
+
+// Done: Clawd hops and raises a waving chequered finish flag.
+const ICON_FLAG = (c: string) =>
+  scene(
+    c,
+    '.hp{animation:hp 1s ease-in-out infinite}@keyframes hp{50%{transform:translateY(-2px)}}' +
+      '.fl{animation:fl .8s ease-in-out infinite alternate;transform-origin:0 50%}@keyframes fl{to{transform:skewY(8deg) scaleX(.9)}}',
+    rects([[6, 35, 28, 1, '#8A8F98']]) +
+      `<g class="hp">${rects([
+        ...clawdBody(8, 18, [[11, 22, 2, 2, INK], [19, 22, 2, 2, INK]], [4, 22, 4, 4, CLAY], [24, 14, 4, 4, CLAY]),
+        [8, 30, 2, 4, CLAY], [12, 30, 2, 4, CLAY], [18, 30, 2, 4, CLAY], [22, 30, 2, 4, CLAY],
+        [26, 4, 1, 16, '#3A3A3C'], // pole
+      ])}${g('fl', [
+        [27, 4, 10, 7, '#F8F6F1'],
+        [27, 4, 2, 2, INK], [31, 4, 2, 2, INK], [35, 4, 2, 2, INK],
+        [29, 6, 2, 2, INK], [33, 6, 2, 2, INK],
+        [27, 8, 2, 2, INK], [31, 8, 2, 2, INK], [35, 8, 2, 2, INK],
+      ])}</g>`,
+  )
+
+// ---------- git ----------
+async function refreshGit($: any, root: string) {
+  if (!root) return
+  try {
+    const st = await $.process.run(['git', '-C', root, 'status', '--porcelain=v1', '-b'], { cwd: root, timeoutMs: 8000 })
+    if (st.exitCode !== 0) { await update($, gitA, () => null); return }
+    const lines = String(st.stdout).split(/\r?\n/).filter(Boolean)
+    let branch: string | null = null
+    const changed: Record<string, string> = {}
+    for (const l of lines) {
+      if (l.startsWith('## ')) { branch = (l.slice(3).split('...')[0] ?? '').replace('No commits yet on ', ''); continue }
+      const code = l.slice(0, 2).trim() || 'M'
+      let p = l.slice(3)
+      if (p.includes(' -> ')) p = p.split(' -> ')[1] ?? p
+      p = p.replace(/^"|"$/g, '')
+      changed[keyOf(join(root, p))] = code
+    }
+    const head = await $.process.run(['git', '-C', root, 'log', '-1', '--format=%h'], { cwd: root, timeoutMs: 5000 })
+    const lastCommit = head.exitCode === 0 ? String(head.stdout).trim() || null : null
+    await update($, gitA, (): Git => ({ branch, changed, lastCommit }))
+  } catch {
+    await update($, gitA, () => null)
+  }
+}
+
+// ---------- register ----------
+export const register: Register = on => {
+  on('session.start', async ($, e, next) => {
+    await $.command.register({ name: 'files-info', description: 'Open the Files pane (what Claude reads and edits, plus the file tree)' })
+    const cwd = norm(await $.session.cwd())
+    const root = (await read($, rootA)) || cwd
+    if (!(await read($, rootA))) await update($, rootA, () => cwd)
+    void $.ui.open({ id: PANE, title: `Files: ${base(root)}` })
+    void refreshGit($, root)
+    return next(e)
+  })
+
+  on('command.run', { command: 'files-info' }, async $ => {
+    const root = (await read($, rootA)) || norm(await $.session.cwd())
+    await $.ui.open({ id: PANE, title: `Files: ${base(root)}` })
+    return { text: 'Files pane opened.' }
+  })
+
+  on('turn.start', async ($, e, next) => {
+    await update($, turnA, () => Date.now())
+    return next(e)
+  })
+
+  on('tool.call', async ($, e, next) => {
+    const tool = e.tool
+    const isRead = tool === 'Read'
+    const isEdit = tool === 'Edit' || tool === 'NotebookEdit'
+    const isWrite = tool === 'Write'
+    const isBash = tool === 'Bash' || tool === 'PowerShell'
+    const raw = (e as Record<string, unknown>).file_path ?? (e as Record<string, unknown>).notebook_path
+    const file = typeof raw === 'string' ? norm(raw) : ''
+
+    if ((isRead || isEdit || isWrite) && file) {
+      let kind: ActKind = isRead ? 'read' : 'edit'
+      if (isWrite) { try { kind = (await $.fs.exists(file)) ? 'edit' : 'create' } catch { kind = 'create' } }
+      const k = keyOf(file)
+      await update($, actsA, m => {
+        const prev = m[k]
+        // a file already edited stays "edited" when it is read again
+        const keep = prev && prev.kind !== 'read' && kind === 'read' ? prev.kind : kind
+        return { ...m, [k]: { path: file, kind: keep, at: Date.now(), isLive: true } }
+      })
+      await update($, nowA, (): Now => ({ kind, path: file }))
+      const ran = await next(e)
+      await update($, actsA, m => (m[k] ? { ...m, [k]: { ...m[k], isLive: false } } : m))
+      await update($, nowA, () => null)
+      if (!isRead) void refreshGit($, await read($, rootA))
+      return ran
+    }
+
+    if (isBash) {
+      const cmd = String((e as Record<string, unknown>).command ?? '')
+      const ran = await next(e)
+      const root = await read($, rootA)
+      if (/\bgit\b[^\n]*\bcommit\b/.test(cmd)) {
+        await refreshGit($, root)
+        const g = await read($, gitA)
+        const hash = g?.lastCommit ?? undefined
+        await update($, actsA, m => {
+          const out: Record<string, Act> = {}
+          for (const [k, a] of Object.entries(m)) {
+            out[k] = (a.kind === 'edit' || a.kind === 'create') && !g?.changed[k] ? { ...a, kind: 'commit', hash } : a
+          }
+          return out
+        })
+      } else if (/\bgit\b|>|mv |cp |rm |New-Item|Remove-Item|Move-Item|Copy-Item|Set-Content|Out-File/.test(cmd)) {
+        void refreshGit($, root)
+      }
+      return ran
+    }
+
+    return next(e)
+  })
+
+  // ---------- render ----------
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
+    const ui = $.ui.resolve(e) as any
+    const { Box, Text, Button, Input } = ui
+    const Svg = ui.Svg ?? (() => null)
+    const cwd = norm(await $.session.cwd())
+    const root = (await read($, rootA)) || cwd
+    const expanded = await read($, expandedA)
+    const query = await read($, queryA)
+    const showSizes = await read($, sizesA)
+    const hideHidden = true
+    const acts = await read($, actsA)
+    const now = await read($, nowA)
+    const turnAt = await read($, turnA)
+    const git = await read($, gitA)
+
+    const touched = Object.values(acts).sort((a, b) => b.at - a.at)
+    const thisTurn = touched.filter(a => a.at >= turnAt)
+    const open = (p: string) => $.process.run(['cmd', '/c', 'start', '', p.replace(/\//g, '\\')], { timeoutMs: 5000 })
+
+    // ----- status card -----
+    let icon = ICON_SLEEP('#8A8F98'), label = 'IDLE', labelColor = '#8A8F98'
+    let headline = 'Waiting for Claude', sub = base(root)
+    if (now) {
+      const isR = now.kind === 'read'
+      icon = isR ? ICON_READ(PURPLE) : ICON_WRITE(ORANGE)
+      label = 'RIGHT NOW'; labelColor = isR ? PURPLE : ORANGE
+      headline = `Claude is ${isR ? 'reading' : now.kind === 'create' ? 'writing' : 'editing'} ${base(now.path)}`
+      sub = `in ${rel(dirOf(now.path), root) === norm(dirOf(now.path)) ? dirOf(now.path) : rel(dirOf(now.path), root) || base(root)}`
+    } else if (thisTurn.length) {
+      const edited = thisTurn.filter(a => a.kind !== 'read')
+      const readN = thisTurn.length - edited.length
+      icon = ICON_FLAG(GREEN)
+      label = 'DONE'; labelColor = GREEN
+      headline = edited.length
+        ? `Claude edited ${edited.length} file${edited.length > 1 ? 's' : ''}`
+        : `Claude read ${readN} file${readN > 1 ? 's' : ''}`
+      const parts: string[] = []
+      if (edited.length) parts.push(edited.slice(0, 2).map(a => base(a.path)).join(', ') + (edited.length > 2 ? ` +${edited.length - 2}` : ''))
+      if (edited.length && readN) parts.push(`opened ${readN} file${readN > 1 ? 's' : ''}`)
+      if (!edited.length) parts.push(thisTurn.slice(0, 3).map(a => base(a.path)).join(', '))
+      sub = parts.join(', ')
+    }
+
+    const dirty = git ? Object.keys(git.changed).length : 0
+    const branchLine = git
+      ? (dirty ? `${dirty} file${dirty > 1 ? 's' : ''} not committed` : 'clean, nothing changed')
+      : 'not a git folder'
+
+    // ----- tree -----
+    type Row = { path: string; name: string; isDir: boolean; depth: number; size: number; mtime: number }
+    const rows: Row[] = []
+    const MAX = 400
+    const exp = new Set(expanded.map(keyOf))
+    async function walk(dir: string, depth: number) {
+      if (rows.length >= MAX) return
+      let list: { name: string; kind: string; size?: number; mtimeMs?: number }[] = []
+      try { list = (await $.fs.list(dir)) as any } catch { return }
+      list = list
+        .filter(x => !(hideHidden && x.name.startsWith('.')))
+        .filter(x => x.name !== 'node_modules' || !hideHidden)
+        .sort((a, b) => (a.kind === 'dir' ? 0 : 1) - (b.kind === 'dir' ? 0 : 1) || a.name.localeCompare(b.name, undefined, { numeric: true, sensitivity: 'base' }))
+      for (const x of list) {
+        if (rows.length >= MAX) return
+        const p = join(dir, x.name)
+        const isDir = x.kind === 'dir'
+        rows.push({ path: p, name: x.name, isDir, depth, size: x.size ?? 0, mtime: x.mtimeMs ?? 0 })
+        if (isDir && exp.has(keyOf(p))) await walk(p, depth + 1)
+      }
+    }
+
+    let found: Row[] = []
+    if (query.trim()) {
+      const q = query.trim().toLowerCase()
+      const queue: [string, number][] = [[root, 0]]
+      let seen = 0
+      while (queue.length && found.length < 60 && seen < 3000) {
+        const [dir, d] = queue.shift()!
+        let list: { name: string; kind: string; size?: number; mtimeMs?: number }[] = []
+        try { list = (await $.fs.list(dir)) as any } catch { continue }
+        for (const x of list) {
+          seen++
+          if (x.name === '.git' || x.name === 'node_modules') continue
+          if (hideHidden && x.name.startsWith('.')) continue
+          const p = join(dir, x.name)
+          if (x.name.toLowerCase().includes(q)) found.push({ path: p, name: x.name, isDir: x.kind === 'dir', depth: 0, size: x.size ?? 0, mtime: x.mtimeMs ?? 0 })
+          if (x.kind === 'dir' && d < 6) queue.push([p, d + 1])
+        }
+      }
+    } else {
+      await walk(root, 0)
+    }
+
+    const Badge = ({ name, isDir }: { name: string; isDir?: boolean }) => {
+      const [t, c] = badgeOf(name, isDir)
+      return <Text size="caption" weight="bold" mono color="#FFFFFF" backgroundColor={c}>{` ${t.padEnd(3, ' ')} `}</Text>
+    }
+
+    const toggle = (p: string) => update($, expandedA, l => {
+      const k = keyOf(p)
+      return l.some(x => keyOf(x) === k) ? l.filter(x => keyOf(x) !== k) : [...l, p]
+    })
+
+    const treeRow = (r: Row, flat: boolean) => {
+      const k = keyOf(r.path)
+      const a = acts[k]
+      const gitCode = git?.changed[k]
+      const isOpen = exp.has(k)
+      const tint = a ? (a.kind === 'read' ? `${PURPLE}22` : a.kind === 'commit' ? `${GREEN}22` : `${ORANGE}22`) : gitCode ? `${BEIGE}26` : undefined
+      const right = r.isDir ? '' : showSizes ? size(r.size) : when(r.mtime)
+      const dot = a ? pill(a).color : gitCode ? BEIGE : undefined
+      return (
+        <Box key={`r-${k}`} flexDirection="row" alignItems="center" gap="xs" paddingLeft={flat ? 0 : r.depth * 2} backgroundColor={tint} hover={{ backgroundColor: '#8882' }}>
+          <Box flexGrow={1} flexDirection="row" alignItems="center" gap="xs" overflow="hidden">
+            {r.isDir
+              ? <Svg source={ICON_FOLDER(isOpen)} alt="folder" width={16} height={13} />
+              : <Box width={0} />}
+            <Button key={`b-${k}`} plain onPress={() => (r.isDir && !flat ? toggle(r.path) : open(r.path))}>
+              {r.isDir ? <Text dimColor>{isOpen ? '▾ ' : '▸ '}</Text> : <Badge name={r.name} />}
+              <Text weight={a ? 'semibold' : 'regular'}>{` ${r.name}`}</Text>
+              {flat ? <Text dimColor size="footnote">{`  ${rel(dirOf(r.path), root)}`}</Text> : ''}
+            </Button>
+            {dot ? <Svg source={DOT(dot)} alt="status" width={7} height={7} /> : <Box width={0} />}
+          </Box>
+          <Text dimColor size="footnote" tabular>{right}</Text>
+        </Box>
+      )
+    }
+
+    const Legend = ({ c, t }: { c: string; t: string }) => (
+      <Box flexDirection="row" alignItems="center" gap="xs">
+        <Svg source={DOT(c)} alt={t} width={8} height={8} />
+        <Text size="caption" dimColor>{t}</Text>
+      </Box>
+    )
+
+    const ToolBtn = ({ id, t, onPress }: { id: string; t: string; onPress: () => unknown }) => (
+      <Button key={id} variant="secondary" onPress={onPress as () => Promise<unknown>}>{t}</Button>
+    )
+
+    return (
+      <Box flexDirection="column" gap="md" padding="sm">
+        {/* status card */}
+        <Box flexDirection="column" gap="sm" padding="md" borderStyle="round" borderColor={`${labelColor}66`} backgroundColor={`${labelColor}10`}>
+          <Box flexDirection="row" gap="md" alignItems="center">
+            <Svg source={icon} alt={label} width={40} height={40} />
+            <Box flexDirection="column" flexGrow={1}>
+              <Box flexDirection="row" justifyContent="space-between" alignItems="center">
+                <Text size="caption" weight="bold" color={labelColor}>{label}</Text>
+                <Button key="refresh" label="↻" plain onPress={() => refreshGit($, root)} />
+              </Box>
+              <Text weight="semibold" maxLines={1}>{headline}</Text>
+              <Text size="footnote" dimColor maxLines={1}>{sub}</Text>
+            </Box>
+          </Box>
+          <Box flexDirection="row" gap="xs" alignItems="center">
+            <Text mono dimColor>⎇</Text>
+            <Text weight="medium">{git?.branch ?? '-'}</Text>
+            <Text dimColor size="footnote">{`· ${branchLine}`}</Text>
+          </Box>
+          <Box flexDirection="row" gap="md">
+            <Legend c={PURPLE} t="Read" />
+            <Legend c={ORANGE} t="Edited" />
+            <Legend c={BEIGE} t="Not committed" />
+            <Legend c={GREEN} t="Done" />
+          </Box>
+        </Box>
+
+        {/* search + actions */}
+        {/* the search box takes the free width; the toggle keeps its own size beside it */}
+        <Box flexDirection="row" gap="xs" alignItems="center">
+          <Box flexGrow={1} flexShrink={1} minWidth={0}>
+            <Input key="find" placeholder="Find a file" value={query}
+              onInput={(v: string) => { void update($, queryA, () => v) }}
+              onSubmit={(v: string) => { void update($, queryA, () => v) }} />
+          </Box>
+          <Box flexShrink={0}>
+            <ToolBtn id="sizes" t={showSizes ? 'Show dates' : 'Show sizes'} onPress={() => update($, sizesA, v => !v)} />
+          </Box>
+        </Box>
+
+        {/* touched card */}
+        {touched.length > 0 && (
+          <Box flexDirection="column" gap="xs" padding="sm" borderStyle="round" borderColor="#8884">
+            <Box flexDirection="row" justifyContent="space-between">
+              <Text size="caption" weight="bold" dimColor>CLAUDE TOUCHED</Text>
+              <Text size="caption" dimColor>{`${touched.length} FILE${touched.length > 1 ? 'S' : ''}`}</Text>
+            </Box>
+            {touched.slice(0, 12).map(a => {
+              const p = pill(a)
+              return (
+                <Box key={`t-${keyOf(a.path)}`} flexDirection="row" alignItems="center" gap="xs">
+                  <Box flexGrow={1} overflow="hidden">
+                    <Button key={`tb-${keyOf(a.path)}`} plain onPress={() => open(a.path)}>
+                      <Badge name={base(a.path)} />
+                      <Text weight="medium">{` ${base(a.path)}`}</Text>
+                      <Text dimColor size="footnote">{`  ${rel(dirOf(a.path), root)}`}</Text>
+                    </Button>
+                  </Box>
+                  <Text size="caption" weight="semibold" color={p.color} backgroundColor={`${p.color}22`}>{` ${p.label}${a.kind === 'commit' && a.hash ? ' ' + a.hash : ''} `}</Text>
+                </Box>
+              )
+            })}
+            {touched.length > 12 && <Text size="footnote" dimColor>{`+${touched.length - 12} more`}</Text>}
+          </Box>
+        )}
+
+        {/* tree */}
+        <Box flexDirection="column" gap="xs">
+          <Box flexDirection="row" justifyContent="space-between">
+            <Text size="caption" weight="bold" dimColor>{query.trim() ? `FOUND ${found.length}` : 'ALL FILES'}</Text>
+            <Text size="caption" dimColor maxLines={1}>{base(root).toUpperCase()}</Text>
+          </Box>
+          {query.trim()
+            ? (found.length ? found.map(r => treeRow(r, true)) : <Text dimColor>No file matches.</Text>)
+            : (rows.length ? rows.map(r => treeRow(r, false)) : <Text dimColor>Empty folder.</Text>)}
+          {!query.trim() && rows.length >= MAX && <Text size="footnote" dimColor>{`Showing first ${MAX} items`}</Text>}
+        </Box>
+
+        {/* footer */}
+        {git?.lastCommit && (
+          <Box flexDirection="row" gap="xs" alignItems="center">
+            <Svg source={DOT(GREEN)} alt="commit" width={8} height={8} />
+            <Text size="footnote" dimColor>{`last commit ${git.lastCommit}`}</Text>
+          </Box>
+        )}
+      </Box>
+    )
+  })
+}
