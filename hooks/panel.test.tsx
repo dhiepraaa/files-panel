@@ -62,12 +62,14 @@ test('right-click: menu opens the file or its location', async ($, on) => {
   runs.length = 0
   await ui.pointer(at(2, 'down', 'right'))
   await ui.press({ key: 'menu-open' })
-  expect(runs).toEqual([['cmd', '/c', 'start', '', 'C:\\proj\\a b.ts']])
+  expect(runs.length).toBe(1)
+  expect(runs[0]!.join(' ')).toContain('UseShellExecute')
+  expect(envs[1]).toEqual({ FILES_PANEL_PATH: 'C:\\proj\\a b.ts' })
   await ui.unmount()
 })
 
 test('left click still opens, and only closes an open menu', async ($, on) => {
-  const { ui, runs } = await seat($, on, TWO)
+  const { ui, runs, envs } = await seat($, on, TWO)
   await ui.pointer(at(0.5, 'down', 'right'))
   expect(await ui.find({ key: 'menu-open' })).toBeDefined()
   await ui.pointer(at(2, 'down', 'left'))
@@ -77,7 +79,8 @@ test('left click still opens, and only closes an open menu', async ($, on) => {
 
   await ui.pointer(at(2, 'down', 'left'))
   await ui.pointer(at(2, 'up', 'left'))
-  expect(runs).toEqual([['cmd', '/c', 'start', '', 'C:\\proj\\a b.ts']])
+  expect(runs.length).toBe(1)
+  expect(envs).toEqual([{ FILES_PANEL_PATH: 'C:\\proj\\a b.ts' }])
   await ui.unmount()
 })
 
@@ -112,5 +115,15 @@ test('a click in the chat, which takes the keyboard from the pane, closes the me
     expect(await ui.find({ key: 'shield-card' })).toBeUndefined()
     await new Promise(r => setTimeout(r, 5))
   }
+  await ui.unmount()
+})
+
+test('a file name never becomes part of the command', async ($, on) => {
+  const { ui, runs, envs } = await seat($, on, [{ name: 'A&B%TEMP%.ts', kind: 'file', size: 1, mtimeMs: 0 }])
+  await ui.pointer(at(0.5, 'down', 'left'))
+  await ui.pointer(at(0.5, 'up', 'left'))
+  expect(runs.length).toBe(1)
+  expect(runs[0]!.join(' ')).not.toContain('A&B')
+  expect(envs).toEqual([{ FILES_PANEL_PATH: 'C:\\proj\\A&B%TEMP%.ts' }])
   await ui.unmount()
 })

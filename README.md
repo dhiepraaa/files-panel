@@ -28,7 +28,7 @@ Run `/files-info` to open the pane.
 ## Requirements
 
 - Claude Code desktop app (the pane and its pictures are drawn there).
-- Opening a file from the pane uses `cmd /c start` and its location PowerShell and Explorer, so those parts work on Windows only.
+- Opening a file or its location from the pane uses PowerShell, so those parts work on Windows only.
 - Git status needs `git` on the PATH; outside a git folder the card says so.
 
 ## Install

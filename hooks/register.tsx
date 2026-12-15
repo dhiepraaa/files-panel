@@ -217,10 +217,30 @@ async function refreshGit($: any, root: string) {
 
 // ---------- opening files ----------
 const win = (p: string) => p.replace(/\//g, '\\')
-const openFile = ($: any, p: string) => $.process.run(['cmd', '/c', 'start', '', win(p)], { timeoutMs: 5000 })
+// Both scripts read the path from the environment: no character in a file name (&, %, quotes)
+// can become part of the command.
+const runOnPath = ($: any, script: string, p: string) =>
+  $.process.run(
+    ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', script],
+    { env: { FILES_PANEL_PATH: win(p) }, timeoutMs: 20000 },
+  )
+// The file's default program; Windows' "Open with" chooser when its type has none (error 1155).
+const OPEN_FILE = `$p = $env:FILES_PANEL_PATH
+$info = New-Object System.Diagnostics.ProcessStartInfo $p
+$info.UseShellExecute = $true
+try { [void][System.Diagnostics.Process]::Start($info) } catch {
+  if ($_.Exception.GetBaseException().NativeErrorCode -ne 1155) { exit 1 }
+  Start-Process rundll32.exe -ArgumentList ('shell32.dll,OpenAs_RunDLL ' + $p)
+}
+exit 0
+`
+async function openFile($: any, p: string) {
+  if (!(await $.fs.exists(p))) { $.ui.toast(`${base(p)} no longer exists`); return }
+  const ran = await runOnPath($, OPEN_FILE, p)
+  if (ran.exitCode !== 0) $.ui.toast(`${base(p)} could not be opened`)
+}
 // Explorer with the item selected. $.process.run starts programs hidden, and an Explorer started
 // hidden keeps its window hidden, so PowerShell starts it, then brings the window to the front.
-// The path travels in the environment: no character in a file name can become part of the command.
 const SHOW_IN_EXPLORER = `$p = $env:FILES_PANEL_PATH; $q = [char]34
 Start-Process explorer.exe -ArgumentList ('/select,' + $q + $p + $q)
 Add-Type -Namespace FP -Name Win -MemberDefinition '[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h); [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int w, int t, uint f); [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr h, bool f);'
@@ -243,10 +263,7 @@ for ($i = 0; $i -lt 25; $i++) {
 `
 async function openLocation($: any, p: string) {
   if (!(await $.fs.exists(p))) { $.ui.toast(`${base(p)} no longer exists`); return }
-  const ran = await $.process.run(
-    ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', SHOW_IN_EXPLORER],
-    { env: { FILES_PANEL_PATH: win(p) }, timeoutMs: 20000 },
-  )
+  const ran = await runOnPath($, SHOW_IN_EXPLORER, p)
   if (ran.exitCode !== 0) $.ui.toast('Explorer could not be opened')
 }
 async function toggleDir($: any, p: string) {

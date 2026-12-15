@@ -1,6 +1,6 @@
 {
   "name": "files-panel",
-  "version": "0.3.2",
+  "version": "0.3.3",
   "description": "A card-style Files pane: what Claude is reading or editing right now (animated pixel Clawd), the files it touched, and a colored file tree",
   "author": { "name": "dhiepraaa" },
   "license": "MIT",
