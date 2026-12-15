@@ -10,6 +10,9 @@ export type Act = {
 
 export type Now = { kind: ActKind; path: string } | null
 
+/** The open right-click menu: which list it is in, on what, and where (cells from that list's corner). */
+export type Menu = { id: number; list: 'tree' | 'touched'; path: string; x: number; y: number } | null
+
 export type Git = {
   branch: string | null
   changed: Record<string, string>
@@ -28,6 +31,7 @@ declare module 'claude-code' {
       now: Shaped<Now>
       turnAt: number
       git: Shaped<Git>
+      menu: Shaped<Menu>
     }
   }
 }

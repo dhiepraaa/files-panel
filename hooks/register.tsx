@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
-import type { Act, ActKind, Git, Now } from '../types'
+import type { Act, ActKind, Git, Menu, Now } from '../types'
 
 const PANE = 'files'
 
@@ -13,6 +13,16 @@ const actsA = atom({ plugin: 'files-panel', key: 'acts' } as const, {}, { shape:
 const nowA = atom({ plugin: 'files-panel', key: 'now' } as const, null, { shape: 'now-1' })
 const turnA = atom({ plugin: 'files-panel', key: 'turnAt' } as const, 0)
 const gitA = atom({ plugin: 'files-panel', key: 'git' } as const, null, { shape: 'git-1' })
+const menuA = atom({ plugin: 'files-panel', key: 'menu' } as const, null, { shape: 'menu-2' })
+// The menu (by its id) drawn while the pane had the keyboard, and the one the keyboard then left.
+// A click anywhere else in the app (the chat, the prompt) is heard only as the pane losing the keyboard.
+let heldMenu = 0
+let leftMenu = 0
+
+// Height of one file row, and of the right-click menu, in cells.
+const ROW = 1.5
+const MENU_H = 6.5
+const MENU_W = 24
 
 // ---------- colours ----------
 const PURPLE = '#8B6CEF'
@@ -205,6 +215,45 @@ async function refreshGit($: any, root: string) {
   }
 }
 
+// ---------- opening files ----------
+const win = (p: string) => p.replace(/\//g, '\\')
+const openFile = ($: any, p: string) => $.process.run(['cmd', '/c', 'start', '', win(p)], { timeoutMs: 5000 })
+// Explorer with the item selected. $.process.run starts programs hidden, and an Explorer started
+// hidden keeps its window hidden, so PowerShell starts it, then brings the window to the front.
+// The path travels in the environment: no character in a file name can become part of the command.
+const SHOW_IN_EXPLORER = `$p = $env:FILES_PANEL_PATH; $q = [char]34
+Start-Process explorer.exe -ArgumentList ('/select,' + $q + $p + $q)
+Add-Type -Namespace FP -Name Win -MemberDefinition '[DllImport("user32.dll")] public static extern bool IsWindowVisible(IntPtr h); [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr a, int x, int y, int w, int t, uint f); [DllImport("user32.dll")] public static extern void SwitchToThisWindow(IntPtr h, bool f);'
+$shell = New-Object -ComObject Shell.Application
+for ($i = 0; $i -lt 25; $i++) {
+  foreach ($w in @($shell.Windows())) {
+    try { $hit = @($w.Document.SelectedItems() | Where-Object { $_.Path -eq $p }).Count -gt 0 } catch { $hit = $false }
+    if (-not $hit) { continue }
+    $h = [IntPtr]$w.HWND
+    $seen = [FP.Win]::IsWindowVisible($h)
+    if (-not $seen -and $i -lt 12) { continue }
+    if (-not $seen) { [void][FP.Win]::SetWindowPos($h, [IntPtr]::Zero, 0, 0, 0, 0, 0x43) }
+    [void][FP.Win]::SetWindowPos($h, [IntPtr](-1), 0, 0, 0, 0, 0x53)
+    [void][FP.Win]::SetWindowPos($h, [IntPtr](-2), 0, 0, 0, 0, 0x53)
+    [FP.Win]::SwitchToThisWindow($h, $true)
+    exit 0
+  }
+  Start-Sleep -Milliseconds 150
+}
+`
+async function openLocation($: any, p: string) {
+  if (!(await $.fs.exists(p))) { $.ui.toast(`${base(p)} no longer exists`); return }
+  const ran = await $.process.run(
+    ['powershell.exe', '-NoProfile', '-NonInteractive', '-Command', SHOW_IN_EXPLORER],
+    { env: { FILES_PANEL_PATH: win(p) }, timeoutMs: 20000 },
+  )
+  if (ran.exitCode !== 0) $.ui.toast('Explorer could not be opened')
+}
+async function toggleDir($: any, p: string) {
+  const k = keyOf(p)
+  await update($, expandedA, l => (l.some(x => keyOf(x) === k) ? l.filter(x => keyOf(x) !== k) : [...l, p]))
+}
+
 // ---------- register ----------
 export const register: Register = on => {
   on('session.start', async ($, e, next) => {
@@ -213,6 +262,7 @@ export const register: Register = on => {
     const root = (await read($, rootA)) || cwd
     if (!(await read($, rootA))) await update($, rootA, () => cwd)
     void $.ui.open({ id: PANE, title: `Files: ${base(root)}` })
+    await update($, menuA, () => null)
     void refreshGit($, root)
     return next(e)
   })
@@ -279,11 +329,41 @@ export const register: Register = on => {
     return next(e)
   })
 
+  // ---------- clicks on the rows (row-clicks.tsx) ----------
+  on('ui.message', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
+    const d = (e.data ?? {}) as Record<string, unknown>
+    if (d.act === 'close') { await update($, menuA, () => null); return {} }
+    if (typeof d.item !== 'string') return next(e)
+    // a folder ends with "/"; a path inside the project is relative to it
+    const isDir = d.item.endsWith('/')
+    const item = isDir ? d.item.slice(0, -1) : d.item
+    const root = (await read($, rootA)) || norm(await $.session.cwd())
+    const path = /^([A-Za-z]:|\/)/.test(item) ? item : join(root, item)
+    if (d.act === 'menu') {
+      const n = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? Math.max(0, v) : 0)
+      const list = e.element === 'clicks-touched' ? 'touched' : 'tree'
+      await update($, menuA, (): Menu => ({ id: Date.now(), list, path, x: Math.min(n(d.x), Math.max(0, n(d.columns) - MENU_W)), y: n(d.y) }))
+    } else if (d.act === 'press') {
+      const isFlat = !!(await read($, queryA)).trim()
+      if (isDir && !isFlat) await toggleDir($, path)
+      else await openFile($, path)
+    }
+    return {}
+  })
+
+  // The keyboard left the rows for an empty part of the pane: the menu goes. (Leaving the pane
+  // altogether raises nothing here: the drawing sees it, as isFocused.)
+  on('ui.focus', { component: 'Pane', requestId: PANE }, async ($, e, next) => {
+    if (e.element === undefined && (await read($, menuA)) !== null) await update($, menuA, () => null)
+    return next(e)
+  })
+
   // ---------- render ----------
   on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const ui = $.ui.resolve(e) as any
     const { Box, Text, Button, Input } = ui
     const Svg = ui.Svg ?? (() => null)
+    const { Client } = ui
     const cwd = norm(await $.session.cwd())
     const root = (await read($, rootA)) || cwd
     const expanded = await read($, expandedA)
@@ -294,10 +374,14 @@ export const register: Register = on => {
     const now = await read($, nowA)
     const turnAt = await read($, turnA)
     const git = await read($, gitA)
+    const opened = await read($, menuA)
+    if (opened && e.props.isFocused) heldMenu = opened.id
+    else if (opened && heldMenu === opened.id) leftMenu = opened.id
+    const menu = opened && leftMenu !== opened.id ? opened : null
 
     const touched = Object.values(acts).sort((a, b) => b.at - a.at)
     const thisTurn = touched.filter(a => a.at >= turnAt)
-    const open = (p: string) => $.process.run(['cmd', '/c', 'start', '', p.replace(/\//g, '\\')], { timeoutMs: 5000 })
+    const open = (p: string) => openFile($, p)
 
     // ----- status card -----
     let icon = ICON_SLEEP('#8A8F98'), label = 'IDLE', labelColor = '#8A8F98'
@@ -377,10 +461,58 @@ export const register: Register = on => {
       return <Text size="caption" weight="bold" mono color="#FFFFFF" backgroundColor={c}>{` ${t.padEnd(3, ' ')} `}</Text>
     }
 
-    const toggle = (p: string) => update($, expandedA, l => {
-      const k = keyOf(p)
-      return l.some(x => keyOf(x) === k) ? l.filter(x => keyOf(x) !== k) : [...l, p]
-    })
+    const toggle = (p: string) => toggleDir($, p)
+
+    const MenuItem = ({ id, t, run }: { id: string; t: string; run: () => Promise<unknown> }) => (
+      <Box key={`mi-${id}`} paddingX="sm" hover={{ backgroundColor: '#FFFFFF22' }}>
+        <Button key={id} plain onPress={async () => { await update($, menuA, () => null); await run() }}>
+          <Text color="#F5F5F5">{t}</Text>
+        </Button>
+      </Box>
+    )
+
+    // The rows, the layer that hears clicks on them, and the menu where the person right-clicked.
+    // Without Client (a surface that has none) the rows' own Buttons still open files.
+    const clickable = (list: 'tree' | 'touched', items: string[], drawn: unknown) => {
+      const total = items.length * ROW
+      const at = menu?.list === list ? menu : null
+      // below the pointer, or above it when the list ends too soon; a short list grows to hold it
+      const top = at ? (at.y + MENU_H > total && at.y >= MENU_H ? at.y - MENU_H : at.y) : 0
+      const extra = at ? Math.max(0, top + MENU_H - total) : 0
+      return (
+        <Box flexDirection="column">
+          {drawn}
+          {extra > 0 ? <Box height={extra} flexShrink={0} /> : null}
+          {Client && items.length > 0 ? (
+            <Box position="absolute" top={0} left={0} right={0} height={total}>
+              <Client key={`clicks-${list}`} module="./row-clicks.tsx" width="100%" height="100%"
+                props={{ items, rowHeight: ROW, isMenuOpen: menu !== null }} />
+            </Box>
+          ) : null}
+          {at ? (
+            <Box key="menu" position="absolute" top={top} left={at.x} width={MENU_W} flexDirection="column" paddingY="xs"
+              borderStyle="round" borderColor="#5A5A5E" backgroundColor="#2B2B2E">
+              <Box flexDirection="row" justifyContent="space-between" alignItems="center" paddingX="sm">
+                <Text size="caption" color="#A8A8AD" maxLines={1}>{base(at.path)}</Text>
+                <Button key="menu-close" plain onPress={() => update($, menuA, () => null)}>
+                  <Text color="#A8A8AD">✕</Text>
+                </Button>
+              </Box>
+              <MenuItem id="menu-open" t="Open" run={() => openFile($, at.path)} />
+              <MenuItem id="menu-location" t="Open file location" run={() => openLocation($, at.path)} />
+            </Box>
+          ) : null}
+        </Box>
+      )
+    }
+    // While the menu is open, a layer over a part of the pane that has no rows: a click there closes it.
+    const shield = (id: string) => (Client && menu ? (
+      <Box position="absolute" top={0} left={0} right={0} bottom={0}>
+        <Client key={`shield-${id}`} module="./row-clicks.tsx" width="100%" height="100%"
+          props={{ items: [], rowHeight: ROW, isMenuOpen: true }} />
+      </Box>
+    ) : null)
+    const rowItems = (l: Row[]) => l.map(r => rel(r.path, root) + (r.isDir ? '/' : ''))
 
     const treeRow = (r: Row, flat: boolean) => {
       const k = keyOf(r.path)
@@ -391,7 +523,7 @@ export const register: Register = on => {
       const right = r.isDir ? '' : showSizes ? size(r.size) : when(r.mtime)
       const dot = a ? pill(a).color : gitCode ? BEIGE : undefined
       return (
-        <Box key={`r-${k}`} flexDirection="row" alignItems="center" gap="xs" paddingLeft={flat ? 0 : r.depth * 2} backgroundColor={tint} hover={{ backgroundColor: '#8882' }}>
+        <Box key={`r-${k}`} flexDirection="row" alignItems="center" gap="xs" height={ROW} flexShrink={0} overflow="hidden" paddingLeft={flat ? 0 : r.depth * 2} backgroundColor={tint} hover={{ backgroundColor: '#8882' }}>
           <Box flexGrow={1} flexDirection="row" alignItems="center" gap="xs" overflow="hidden">
             {r.isDir
               ? <Svg source={ICON_FOLDER(isOpen)} alt="folder" width={16} height={13} />
@@ -445,6 +577,7 @@ export const register: Register = on => {
             <Legend c={BEIGE} t="Not committed" />
             <Legend c={GREEN} t="Done" />
           </Box>
+          {shield('card')}
         </Box>
 
         {/* search + actions */}
@@ -458,6 +591,7 @@ export const register: Register = on => {
           <Box flexShrink={0}>
             <ToolBtn id="sizes" t={showSizes ? 'Show dates' : 'Show sizes'} onPress={() => update($, sizesA, v => !v)} />
           </Box>
+          {shield('search')}
         </Box>
 
         {/* touched card */}
@@ -466,11 +600,12 @@ export const register: Register = on => {
             <Box flexDirection="row" justifyContent="space-between">
               <Text size="caption" weight="bold" dimColor>CLAUDE TOUCHED</Text>
               <Text size="caption" dimColor>{`${touched.length} FILE${touched.length > 1 ? 'S' : ''}`}</Text>
+              {shield('touched')}
             </Box>
-            {touched.slice(0, 12).map(a => {
+            {clickable('touched', touched.slice(0, 12).map(a => rel(a.path, root)), touched.slice(0, 12).map(a => {
               const p = pill(a)
               return (
-                <Box key={`t-${keyOf(a.path)}`} flexDirection="row" alignItems="center" gap="xs">
+                <Box key={`t-${keyOf(a.path)}`} flexDirection="row" alignItems="center" gap="xs" height={ROW} flexShrink={0} overflow="hidden">
                   <Box flexGrow={1} overflow="hidden">
                     <Button key={`tb-${keyOf(a.path)}`} plain onPress={() => open(a.path)}>
                       <Badge name={base(a.path)} />
@@ -481,7 +616,7 @@ export const register: Register = on => {
                   <Text size="caption" weight="semibold" color={p.color} backgroundColor={`${p.color}22`}>{` ${p.label}${a.kind === 'commit' && a.hash ? ' ' + a.hash : ''} `}</Text>
                 </Box>
               )
-            })}
+            }))}
             {touched.length > 12 && <Text size="footnote" dimColor>{`+${touched.length - 12} more`}</Text>}
           </Box>
         )}
@@ -491,10 +626,11 @@ export const register: Register = on => {
           <Box flexDirection="row" justifyContent="space-between">
             <Text size="caption" weight="bold" dimColor>{query.trim() ? `FOUND ${found.length}` : 'ALL FILES'}</Text>
             <Text size="caption" dimColor maxLines={1}>{base(root).toUpperCase()}</Text>
+            {shield('tree')}
           </Box>
           {query.trim()
-            ? (found.length ? found.map(r => treeRow(r, true)) : <Text dimColor>No file matches.</Text>)
-            : (rows.length ? rows.map(r => treeRow(r, false)) : <Text dimColor>Empty folder.</Text>)}
+            ? (found.length ? clickable('tree', rowItems(found), found.map(r => treeRow(r, true))) : <Text dimColor>No file matches.</Text>)
+            : (rows.length ? clickable('tree', rowItems(rows), rows.map(r => treeRow(r, false))) : <Text dimColor>Empty folder.</Text>)}
           {!query.trim() && rows.length >= MAX && <Text size="footnote" dimColor>{`Showing first ${MAX} items`}</Text>}
         </Box>
 

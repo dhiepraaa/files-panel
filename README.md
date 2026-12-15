@@ -16,6 +16,7 @@ A Claude Code mod that adds a card-style **Files** pane beside the chat: what Cl
   It also shows the git branch and how many files are not committed, a legend (Read, Edited, Not committed, Done), and a ↻ refresh button in its top-right corner.
 - **Find a file** search box, with a **Show sizes / Show dates** toggle beside it that keeps its size while the search box fills the pane's width.
 - **Claude touched**: the files read, edited, created or committed this session; click one to open it.
+- **Right-click** a file or folder in either list for a menu: **Open**, or **Open file location** (Explorer with the item selected). Click anywhere else, or press Esc, to close it.
 - **All files**: the project tree with file-type badges, folders that expand, and a dot on files Claude touched or that git sees as changed.
 
 The animations stop when the system asks for reduced motion. The pane follows the app's theme.
@@ -27,7 +28,7 @@ Run `/files-info` to open the pane.
 ## Requirements
 
 - Claude Code desktop app (the pane and its pictures are drawn there).
-- Opening a file from the pane uses `cmd /c start`, so that part works on Windows only.
+- Opening a file from the pane uses `cmd /c start` and its location PowerShell and Explorer, so those parts work on Windows only.
 - Git status needs `git` on the PATH; outside a git folder the card says so.
 
 ## Install
