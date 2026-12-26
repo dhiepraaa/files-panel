@@ -4,11 +4,11 @@ export type Act = {
   path: string
   kind: ActKind
   at: number
-  isLive: boolean
   hash?: string
 }
 
-export type Now = { kind: ActKind; path: string } | null
+/** A call on a file that is running now. */
+export type Live = { id: string; kind: ActKind; path: string }
 
 /** The open right-click menu: which list it is in, on what, and where (cells from that list's corner). */
 export type Menu = { id: number; list: 'tree' | 'touched'; path: string; x: number; y: number } | null
@@ -19,6 +19,9 @@ export type Git = {
   lastCommit: string | null
 } | null
 
+/** What the last refresh found; `seq` orders refreshes that overlap. */
+export type GitRead = { seq: number; git: Git }
+
 declare module 'claude-code' {
   interface PluginState {
     'files-panel': {
@@ -28,9 +31,9 @@ declare module 'claude-code' {
       showSizes: boolean
       hideHidden: boolean
       acts: Shaped<Record<string, Act>>
-      now: Shaped<Now>
+      live: Shaped<Live[]>
       turnAt: number
-      git: Shaped<Git>
+      git: Shaped<GitRead>
       menu: Shaped<Menu>
     }
   }

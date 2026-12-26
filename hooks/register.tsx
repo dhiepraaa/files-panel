@@ -1,7 +1,7 @@
 import { atom, read, update } from 'claude-code'
 import type { Register } from 'claude-code'
 
-import type { Act, ActKind, Git, Menu, Now } from '../types'
+import type { Act, ActKind, Git, GitRead, Live, Menu } from '../types'
 
 const PANE = 'files'
 
@@ -10,9 +10,10 @@ const expandedA = atom({ plugin: 'files-panel', key: 'expanded' } as const, [], 
 const queryA = atom({ plugin: 'files-panel', key: 'query' } as const, '')
 const sizesA = atom({ plugin: 'files-panel', key: 'showSizes' } as const, false)
 const actsA = atom({ plugin: 'files-panel', key: 'acts' } as const, {}, { shape: 'acts-1' })
-const nowA = atom({ plugin: 'files-panel', key: 'now' } as const, null, { shape: 'now-1' })
+// The calls on files that are running, oldest first: several can run at once.
+const liveA = atom({ plugin: 'files-panel', key: 'live' } as const, [], { shape: 'live-1' })
 const turnA = atom({ plugin: 'files-panel', key: 'turnAt' } as const, 0)
-const gitA = atom({ plugin: 'files-panel', key: 'git' } as const, null, { shape: 'git-1' })
+const gitA = atom({ plugin: 'files-panel', key: 'git' } as const, { seq: 0, git: null }, { shape: 'git-2' })
 const menuA = atom({ plugin: 'files-panel', key: 'menu' } as const, null, { shape: 'menu-2' })
 // The menu (by its id) drawn while the pane had the keyboard, and the one the keyboard then left.
 // A click anywhere else in the app (the chat, the prompt) is heard only as the pane losing the keyboard.
@@ -50,15 +51,20 @@ const BADGES: Record<string, [string, string]> = {
 const OPENED_EXT = new Set(['pdf', 'docx', 'doc', 'xlsx', 'xls', 'xlsm', 'pptx', 'png', 'jpg', 'jpeg', 'gif', 'webp', 'mp4', 'mov'])
 
 // ---------- helpers ----------
-const norm = (p: string) => p.replace(/\\/g, '/').replace(/\/+$/, '')
+// A drive's root keeps its slash: Windows reads "D:" as the current folder on that drive.
+const norm = (p: string) => {
+  const s = p.replace(/\\/g, '/').replace(/\/+$/, '')
+  return /^[A-Za-z]:$/.test(s) || (!s && p) ? `${s}/` : s
+}
+const under = (dir: string) => (dir.endsWith('/') ? dir : `${dir}/`)
 const keyOf = (p: string) => norm(p).toLowerCase()
 const base = (p: string) => norm(p).split('/').pop() || p
-const dirOf = (p: string) => { const n = norm(p); const i = n.lastIndexOf('/'); return i > 0 ? n.slice(0, i) : n }
+const dirOf = (p: string) => { const n = norm(p); const i = n.lastIndexOf('/'); return i > 0 ? norm(n.slice(0, i)) : n }
 const ext = (name: string) => { const i = name.lastIndexOf('.'); return i > 0 ? name.slice(i + 1).toLowerCase() : '' }
-const join = (a: string, b: string) => `${norm(a)}/${b}`
+const join = (a: string, b: string) => `${under(norm(a))}${b}`
 const rel = (p: string, root: string) => {
-  const k = keyOf(p), r = keyOf(root)
-  return k.startsWith(r + '/') ? norm(p).slice(r.length + 1) : norm(p)
+  const r = under(keyOf(root))
+  return keyOf(p).startsWith(r) ? norm(p).slice(r.length) : norm(p)
 }
 
 function badgeOf(name: string, isDir = false): [string, string] {
@@ -85,12 +91,12 @@ function size(b: number): string {
   return `${(b / 1024 ** 3).toFixed(1)} GB`
 }
 
-function pill(a: Act): { label: string; color: string } {
-  if (a.kind === 'read') return a.isLive
+function pill(a: Act, isLive: boolean): { label: string; color: string } {
+  if (a.kind === 'read') return isLive
     ? { label: 'Reading', color: PURPLE }
     : { label: OPENED_EXT.has(ext(a.path)) ? 'Opened' : 'Read', color: PURPLE }
-  if (a.kind === 'edit') return { label: a.isLive ? 'Editing' : 'Edited', color: ORANGE }
-  if (a.kind === 'create') return { label: a.isLive ? 'Writing' : 'Created', color: ORANGE }
+  if (a.kind === 'edit') return { label: isLive ? 'Editing' : 'Edited', color: ORANGE }
+  if (a.kind === 'create') return { label: isLive ? 'Writing' : 'Created', color: ORANGE }
   return { label: 'Committed', color: GREEN }
 }
 
@@ -191,27 +197,87 @@ const ICON_FLAG = (c: string) =>
   )
 
 // ---------- git ----------
-async function refreshGit($: any, root: string) {
-  if (!root) return
+async function runGit($: any, root: string, args: string[]) {
+  const ran = await $.process.run(['git', '-C', root, ...args], { cwd: root, timeoutMs: 8000 })
+  // a list cut short would read as "the rest is unchanged"
+  if (ran.isStdoutTruncated) throw new Error('git answered more than can be read')
+  return ran
+}
+
+// Git names files from the repository's top folder, which can be above `root`.
+async function gitPaths($: any, root: string): Promise<((p: string) => string) | null> {
+  const at = await runGit($, root, ['rev-parse', '--show-toplevel', '--show-prefix'])
+  if (at.exitCode !== 0) return null
+  const [top = '', prefix = ''] = String(at.stdout).split(/\r?\n/)
+  // a file below `root` keeps the spelling of `root`, which may reach the repository through a link
+  return p => join(...(p.toLowerCase().startsWith(prefix.toLowerCase()) ? [root, p.slice(prefix.length)] as const : [top, p] as const))
+}
+
+async function readGit($: any, root: string): Promise<Git> {
   try {
-    const st = await $.process.run(['git', '-C', root, 'status', '--porcelain=v1', '-b'], { cwd: root, timeoutMs: 8000 })
-    if (st.exitCode !== 0) { await update($, gitA, () => null); return }
-    const lines = String(st.stdout).split(/\r?\n/).filter(Boolean)
+    const st = await runGit($, root, ['status', '--porcelain=v1', '-z', '-b'])
+    if (st.exitCode !== 0) return null
+    const full = await gitPaths($, root)
+    if (!full) return null
     let branch: string | null = null
     const changed: Record<string, string> = {}
-    for (const l of lines) {
+    const parts = String(st.stdout).split('\0')
+    for (let i = 0; i < parts.length; i++) {
+      const l = parts[i]!
+      if (!l) continue
       if (l.startsWith('## ')) { branch = (l.slice(3).split('...')[0] ?? '').replace('No commits yet on ', ''); continue }
-      const code = l.slice(0, 2).trim() || 'M'
-      let p = l.slice(3)
-      if (p.includes(' -> ')) p = p.split(' -> ')[1] ?? p
-      p = p.replace(/^"|"$/g, '')
-      changed[keyOf(join(root, p))] = code
+      changed[keyOf(full(l.slice(3)))] = l.slice(0, 2).trim() || 'M'
+      // a rename or a copy is followed by the old name
+      if (/[RC]/.test(l.slice(0, 2))) i++
     }
-    const head = await $.process.run(['git', '-C', root, 'log', '-1', '--format=%h'], { cwd: root, timeoutMs: 5000 })
-    const lastCommit = head.exitCode === 0 ? String(head.stdout).trim() || null : null
-    await update($, gitA, (): Git => ({ branch, changed, lastCommit }))
+    const head = await runGit($, root, ['log', '-1', '--format=%h'])
+    return { branch, changed, lastCommit: head.exitCode === 0 ? String(head.stdout).trim() || null : null }
   } catch {
-    await update($, gitA, () => null)
+    return null
+  }
+}
+
+// Refreshes overlap: one that started earlier never replaces the answer of a later one.
+// The order is kept with the answer, as a write can be retried, and grows across a reload of the mod.
+let lastSeq = 0
+async function refreshGit($: any, root: string): Promise<Git> {
+  if (!root) return null
+  const seq = lastSeq = Math.max(Date.now(), lastSeq + 1)
+  const git = await readGit($, root)
+  await update($, gitA, (was): GitRead => (was.seq > seq ? was : { seq, git }))
+  return git
+}
+
+/** The commit HEAD is at; null in a repository without one; undefined when git cannot tell. */
+async function headOf($: any, root: string): Promise<string | null | undefined> {
+  try {
+    const at = await runGit($, root, ['rev-parse', '-q', '--verify', 'HEAD'])
+    return at.exitCode === 0 ? String(at.stdout).trim() : at.exitCode === 1 ? null : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/** The files (by key) in the commits made since `before`, each with its newest commit; none when HEAD did not move. */
+async function committedSince($: any, root: string, before: string | null | undefined): Promise<Map<string, string>> {
+  const none = new Map<string, string>()
+  if (!root || before === undefined) return none
+  const after = await headOf($, root)
+  if (!after || after === before) return none
+  try {
+    const full = await gitPaths($, root)
+    const log = await runGit($, root, ['log', '--name-only', '--no-renames', '-z', '--format=%x01%h', before ? `${before}..${after}` : after])
+    if (!full || log.exitCode !== 0) return none
+    const files = new Map<string, string>()
+    let hash = ''
+    for (const part of String(log.stdout).split('\0')) {
+      if (part.startsWith('\x01')) { hash = part.slice(1); continue }
+      const p = part.replace(/^\n/, '') // a commit's first file follows a line break
+      if (p && !files.has(keyOf(full(p)))) files.set(keyOf(full(p)), hash)
+    }
+    return files
+  } catch {
+    return none
   }
 }
 
@@ -280,6 +346,7 @@ export const register: Register = on => {
     if (!(await read($, rootA))) await update($, rootA, () => cwd)
     void $.ui.open({ id: PANE, title: `Files: ${base(root)}` })
     await update($, menuA, () => null)
+    await update($, liveA, () => [])
     void refreshGit($, root)
     return next(e)
   })
@@ -312,31 +379,39 @@ export const register: Register = on => {
         const prev = m[k]
         // a file already edited stays "edited" when it is read again
         const keep = prev && prev.kind !== 'read' && kind === 'read' ? prev.kind : kind
-        return { ...m, [k]: { path: file, kind: keep, at: Date.now(), isLive: true } }
+        return { ...m, [k]: { path: file, kind: keep, at: Date.now() } }
       })
-      await update($, nowA, (): Now => ({ kind, path: file }))
-      const ran = await next(e)
-      await update($, actsA, m => (m[k] ? { ...m, [k]: { ...m[k], isLive: false } } : m))
-      await update($, nowA, () => null)
-      if (!isRead) void refreshGit($, await read($, rootA))
-      return ran
+      const live: Live = { id: e.tool_use_id, kind, path: file }
+      await update($, liveA, l => [...l, live])
+      try {
+        return await next(e)
+      } finally {
+        await update($, liveA, l => l.filter(x => x.id !== live.id))
+        if (!isRead) void refreshGit($, await read($, rootA))
+      }
     }
 
     if (isBash) {
       const cmd = String((e as Record<string, unknown>).command ?? '')
-      const ran = await next(e)
       const root = await read($, rootA)
-      if (/\bgit\b[^\n]*\bcommit\b/.test(cmd)) {
-        await refreshGit($, root)
-        const g = await read($, gitA)
-        const hash = g?.lastCommit ?? undefined
-        await update($, actsA, m => {
-          const out: Record<string, Act> = {}
-          for (const [k, a] of Object.entries(m)) {
-            out[k] = (a.kind === 'edit' || a.kind === 'create') && !g?.changed[k] ? { ...a, kind: 'commit', hash } : a
-          }
-          return out
-        })
+      const isCommit = /\bgit\b[^\n]*\bcommit\b/.test(cmd)
+      const before = isCommit && root ? await headOf($, root) : undefined
+      const startedAt = Date.now()
+      const ran = await next(e)
+      if (isCommit) {
+        const done = await committedSince($, root, before)
+        const g = await refreshGit($, root)
+        if (g && done.size > 0) {
+          await update($, actsA, m => {
+            const out: Record<string, Act> = {}
+            for (const [k, a] of Object.entries(m)) {
+              // one edited again since the commit began is an edit, whatever git said before that
+              const isIn = (a.kind === 'edit' || a.kind === 'create') && a.at <= startedAt && done.has(k) && !g.changed[k]
+              out[k] = isIn ? { ...a, kind: 'commit', hash: done.get(k) } : a
+            }
+            return out
+          })
+        }
       } else if (/\bgit\b|>|mv |cp |rm |New-Item|Remove-Item|Move-Item|Copy-Item|Set-Content|Out-File/.test(cmd)) {
         void refreshGit($, root)
       }
@@ -388,9 +463,11 @@ export const register: Register = on => {
     const showSizes = await read($, sizesA)
     const hideHidden = true
     const acts = await read($, actsA)
-    const now = await read($, nowA)
+    const live = await read($, liveA)
+    const now = live.at(-1) ?? null
+    const liveKeys = new Set(live.map(l => keyOf(l.path)))
     const turnAt = await read($, turnA)
-    const git = await read($, gitA)
+    const { git } = await read($, gitA)
     const opened = await read($, menuA)
     if (opened && e.props.isFocused) heldMenu = opened.id
     else if (opened && heldMenu === opened.id) leftMenu = opened.id
@@ -451,16 +528,18 @@ export const register: Register = on => {
       }
     }
 
+    const MAX_FOUND = 60
     let found: Row[] = []
     if (query.trim()) {
       const q = query.trim().toLowerCase()
       const queue: [string, number][] = [[root, 0]]
       let seen = 0
-      while (queue.length && found.length < 60 && seen < 3000) {
+      while (queue.length && found.length < MAX_FOUND && seen < 3000) {
         const [dir, d] = queue.shift()!
         let list: { name: string; kind: string; size?: number; mtimeMs?: number }[] = []
         try { list = (await $.fs.list(dir)) as any } catch { continue }
         for (const x of list) {
+          if (found.length >= MAX_FOUND) break
           seen++
           if (x.name === '.git' || x.name === 'node_modules') continue
           if (hideHidden && x.name.startsWith('.')) continue
@@ -538,7 +617,7 @@ export const register: Register = on => {
       const isOpen = exp.has(k)
       const tint = a ? (a.kind === 'read' ? `${PURPLE}22` : a.kind === 'commit' ? `${GREEN}22` : `${ORANGE}22`) : gitCode ? `${BEIGE}26` : undefined
       const right = r.isDir ? '' : showSizes ? size(r.size) : when(r.mtime)
-      const dot = a ? pill(a).color : gitCode ? BEIGE : undefined
+      const dot = a ? pill(a, liveKeys.has(k)).color : gitCode ? BEIGE : undefined
       return (
         <Box key={`r-${k}`} flexDirection="row" alignItems="center" gap="xs" height={ROW} flexShrink={0} overflow="hidden" paddingLeft={flat ? 0 : r.depth * 2} backgroundColor={tint} hover={{ backgroundColor: '#8882' }}>
           <Box flexGrow={1} flexDirection="row" alignItems="center" gap="xs" overflow="hidden">
@@ -620,7 +699,7 @@ export const register: Register = on => {
               {shield('touched')}
             </Box>
             {clickable('touched', touched.slice(0, 12).map(a => rel(a.path, root)), touched.slice(0, 12).map(a => {
-              const p = pill(a)
+              const p = pill(a, liveKeys.has(keyOf(a.path)))
               return (
                 <Box key={`t-${keyOf(a.path)}`} flexDirection="row" alignItems="center" gap="xs" height={ROW} flexShrink={0} overflow="hidden">
                   <Box flexGrow={1} overflow="hidden">
@@ -641,7 +720,7 @@ export const register: Register = on => {
         {/* tree */}
         <Box flexDirection="column" gap="xs">
           <Box flexDirection="row" justifyContent="space-between">
-            <Text size="caption" weight="bold" dimColor>{query.trim() ? `FOUND ${found.length}` : 'ALL FILES'}</Text>
+            <Text size="caption" weight="bold" dimColor>{query.trim() ? `FOUND ${found.length}${found.length >= MAX_FOUND ? '+' : ''}` : 'ALL FILES'}</Text>
             <Text size="caption" dimColor maxLines={1}>{base(root).toUpperCase()}</Text>
             {shield('tree')}
           </Box>
